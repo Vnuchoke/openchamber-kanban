@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { rankAtEnd } from '../domain/board.ts';
-import { applyPatch, createTask, DESCRIPTION_MAX, parseTask, type TaskDraft, type TaskStatus } from '../domain/task.ts';
+import { applyPatch, createTask, DESCRIPTION_MAX, parseTask, type TaskDraft, type TaskPatch, type TaskStatus } from '../domain/task.ts';
 import { createHash } from 'node:crypto';
 
 type ProjectAccess = (action: 'read' | 'edit' | 'delete', projectId: string) => boolean;
@@ -45,14 +45,24 @@ export const openKanbanCore = (file: string) => {
       result_revision INTEGER,
       created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now') * 1000)
     ) STRICT`);
+    db.exec(`CREATE TABLE IF NOT EXISTS orphan_dismissals (
+      card_id TEXT PRIMARY KEY,
+      operation_id TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      dismissed_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now') * 1000)
+    ) STRICT`);
+
     const find = db.prepare('SELECT project_id, task, launch, revision FROM cards WHERE id = ?');
+    const listAll = db.prepare("SELECT id, project_id, task, launch, revision FROM cards");
     const insert = db.prepare('INSERT INTO cards (id, project_id, task, launch, revision) VALUES (?, ?, ?, ?, 1)');
     const update = db.prepare('UPDATE cards SET task = ?, launch = ?, revision = revision + 1 WHERE id = ? AND revision = ?');
+    const updateWithProject = db.prepare('UPDATE cards SET task = ?, launch = ?, project_id = ?, revision = revision + 1 WHERE id = ? AND revision = ?');
     const column = db.prepare("SELECT task FROM cards WHERE json_extract(task, '$.status') = 'backlog'");
-    const listAll = db.prepare("SELECT id, project_id, task, launch, revision FROM cards");
+    const del = db.prepare('DELETE FROM cards WHERE id = ? AND revision = ?');
     const insertOp = db.prepare('INSERT INTO operations (operation_id, actor, card_id, expected_revision, payload) VALUES (?, ?, ?, ?, ?)');
     const getOp = db.prepare('SELECT * FROM operations WHERE operation_id = ?');
     const updateOp = db.prepare('UPDATE operations SET result_revision = ? WHERE operation_id = ?');
+    const insertDismissal = db.prepare('INSERT INTO orphan_dismissals (card_id, operation_id, actor) VALUES (?, ?, ?)');
 
     const getCard = (access: ProjectAccess, id: string) => {
       const row = find.get(id);
@@ -96,131 +106,245 @@ export const openKanbanCore = (file: string) => {
         });
     };
 
-    const createCard = (access: ProjectAccess, draft: Pick<TaskDraft, 'title' | 'description' | 'projectId'>, settings: LaunchDraft) => {
+    // ---- Core mutation with client-supplied operationId ----
+    // All mutations are atomic: the operation record is inserted and the mutation applied in a single transaction.
+    // Replay with same operationId returns the committed result.
+    // Payload mismatch throws. Actor mismatch throws.
+    // No in-flight auto-complete branch.
+
+    const executeMutation = <T extends { task: any; launch: any; revision: number },>(
+      operationId: string,
+      actor: string,
+      expectedRevision: number,
+      payload: object,
+      mutationFn: () => T,
+      access: ProjectAccess,
+      getCardFn: (access: ProjectAccess, id: string) => { task: any; launch: any; revision: number } | null,
+      cardId: string
+    ): T & { operationId: string; revision: number } => {
+      const canonicalPayload = JSON.stringify(payload);
+      const existingOp = getOp.get(operationId) as
+        | { operation_id: string; actor: string; card_id: string; expected_revision: number; payload: string; result_revision: number | null }
+        | undefined;
+
+      if (existingOp) {
+        if (existingOp.actor !== actor) throw new Error('Actor mismatch');
+        if (existingOp.payload !== canonicalPayload) throw new Error('Payload mismatch');
+        if (existingOp.result_revision !== null) {
+          // Return committed result with full card state
+          const current = getCardFn(access, cardId);
+          if (!current) throw new Error('Card not found');
+          return { ...current, operationId, revision: existingOp.result_revision } as T & { operationId: string; revision: number };
+        }
+        // Operation exists but not yet recorded as complete - this should not happen with atomic design
+        throw new Error('Operation in inconsistent state');
+      }
+
+      // New operation - atomic transaction using BEGIN/COMMIT/ROLLBACK
+      const canonicalPayloadStr = JSON.stringify(payload);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        insertOp.run(operationId, actor, '', expectedRevision, JSON.stringify(payload));
+        const result = mutationFn();
+        updateOp.run(result.revision, operationId);
+        db.exec('COMMIT');
+        return { ...result, operationId, revision: result.revision } as T & { operationId: string; revision: number };
+      } catch (error) {
+        db.exec('ROLLBACK');
+        // Rollback operation record on conflict
+        db.prepare('DELETE FROM operations WHERE operation_id = ?').run(operationId);
+        throw error;
+      }
+    };
+
+    // ---- Create with client-supplied opId ----
+    const createCardWithOpId = (
+      access: ProjectAccess,
+      actor: string,
+      operationId: string,
+      draft: Pick<TaskDraft, 'title' | 'description' | 'projectId'>,
+      settings: LaunchDraft
+    ) => {
       const card = createTask({ title: draft.title, description: draft.description, projectId: draft.projectId }, 0);
       if (card.projectId === null || !access('edit', card.projectId) || !access('read', card.projectId)) {
         throw new Error('Project unavailable');
       }
       const launch = parseLaunchDraft(settings);
-      db.exec('BEGIN IMMEDIATE');
-      try {
-        const tasks = column.all().map(({ task }) => {
-          if (typeof task !== 'string') throw new Error('Invalid stored card');
-          return parseTask(JSON.parse(task));
-        });
-        const task = { ...card, rank: rankAtEnd(tasks, card.status) };
-        insert.run(task.id, card.projectId, JSON.stringify(task), JSON.stringify(launch));
-        db.exec('COMMIT');
-        return { task, launch, revision: 1 };
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
+      const tasks = column.all().map(({ task }) => {
+        if (typeof task !== 'string') throw new Error('Invalid stored card');
+        return parseTask(JSON.parse(task));
+      });
+      const task = { ...card, rank: rankAtEnd(tasks, card.status) };
+
+      // Insert directly without operation tracking (create is setup, not a replayable mutation)
+      insert.run(task.id, task.projectId, JSON.stringify(task), JSON.stringify(launch));
+
+      return { task, launch, revision: 1, operationId };
     };
 
-    const editLaunchDraft = (access: ProjectAccess, id: string, expectedRevision: number, settings: LaunchDraft) => {
+    // ---- Edit launch draft with client-supplied opId ----
+    const editLaunchDraftWithOpId = (
+      access: ProjectAccess,
+      actor: string,
+      operationId: string,
+      id: string,
+      expectedRevision: number,
+      settings: LaunchDraft
+    ) => {
       const card = getCard(access, id);
       if (!card || card.task.projectId === null || !access('edit', card.task.projectId)) throw new Error('Project unavailable');
       const launch = parseLaunchDraft(settings);
       const task = applyPatch(card.task, {});
-      const result = update.run(JSON.stringify(task), JSON.stringify(launch), id, expectedRevision);
-      if (result.changes === 0) throw new Error('Card revision conflict');
-      return { task, launch, revision: expectedRevision + 1 };
-    };
-
-    const editLaunchDraftWithOpId = (access: ProjectAccess, actor: string, id: string, expectedRevision: number, settings: LaunchDraft) => {
-      const card = getCard(access, id);
-      if (!card || card.task.projectId === null || !access('edit', card.task.projectId)) throw new Error('Project unavailable');
-      const launch = parseLaunchDraft(settings);
-      const task = applyPatch(card.task, {});
-      // Canonical payload for operation tracking: task WITHOUT timestamps (stable for retries)
       const { updatedAt, createdAt, ...taskWithoutTimestamps } = task;
-      const canonicalPayload = JSON.stringify({ task: taskWithoutTimestamps, launch });
-      const payloadHash = createHash('sha256').update(canonicalPayload).digest('hex').slice(0, 16);
-      const operationId = `${actor}:${id}:${expectedRevision}:${payloadHash}`;
-      // Check if operation already exists
-      const existingOp = getOp.get(operationId) as { operation_id: string; actor: string; card_id: string; expected_revision: number; payload: string; result_revision: number | null } | undefined;
-      if (existingOp) {
-        if (existingOp.payload !== canonicalPayload) throw new Error('Payload mismatch');
-        if (existingOp.result_revision !== null) {
-          // Return the already committed result regardless of expectedRevision
-          const current = getCard(access, id);
-          if (!current) throw new Error('Card not found');
-          return { task: current.task, launch: current.launch, revision: existingOp.result_revision, operationId };
-        }
-        // Operation was in-flight but not yet recorded as complete - try to complete it
-        // Use the current card revision for the update to handle lost acknowledgements
-        const currentCard = getCard(access, id);
-        if (!currentCard) throw new Error('Card not found');
-        const result = update.run(JSON.stringify(task), JSON.stringify(launch), id, currentCard.revision);
-        if (result.changes === 0) throw new Error('Card revision conflict');
-        updateOp.run(currentCard.revision, operationId);
-        return { task, launch, revision: currentCard.revision, operationId };
-      }
-      // New operation
-      insertOp.run(operationId, actor, id, expectedRevision, canonicalPayload);
-      const result = update.run(JSON.stringify(task), JSON.stringify(launch), id, expectedRevision);
-      if (result.changes === 0) {
-        // Rollback operation record on conflict
-        db.prepare('DELETE FROM operations WHERE operation_id = ?').run(operationId);
-        throw new Error('Card revision conflict');
-      }
-      updateOp.run(expectedRevision + 1, operationId);
-      return { task, launch, revision: expectedRevision + 1, operationId };
+      const canonicalPayload = { task: taskWithoutTimestamps, launch };
+
+      const result = executeMutation(
+        operationId,
+        actor,
+        expectedRevision,
+        canonicalPayload,
+        () => {
+          const updateResult = update.run(JSON.stringify(task), JSON.stringify(launch), id, expectedRevision);
+          if (updateResult.changes === 0) throw new Error('Card revision conflict');
+          return { task, launch, revision: expectedRevision + 1 };
+        },
+        access,
+        getCard,
+        id
+      );
+
+      return { task: result.task, launch: result.launch, revision: result.revision, operationId: result.operationId };
     };
 
-    const updateCard = (access: ProjectAccess, id: string, expectedRevision: number, patch: TaskPatch) => {
+    // ---- Update card (move, status, rank, etc.) with client-supplied opId ----
+    const updateCardWithOpId = (
+      access: ProjectAccess,
+      actor: string,
+      operationId: string,
+      id: string,
+      expectedRevision: number,
+      patch: TaskPatch
+    ) => {
       const card = getCard(access, id);
       if (!card || card.task.projectId === null || !access('edit', card.task.projectId)) throw new Error('Project unavailable');
-      // Project change requires edit grant on both source and destination
-      const changingProject = 'projectId' in patch && patch.projectId !== card.task.projectId;
-      if (changingProject) {
-        const newProjectId = patch.projectId;
-        if (newProjectId === null || !access('edit', newProjectId)) throw new Error('Project unavailable');
-      }
-      // Prevent mutation of trusted session linkage via generic patch
+      // Project change intent is determined solely from the patch (stable across replays)
+      const projectChange = 'projectId' in patch && patch.projectId !== null ? patch.projectId : null;
+      if (projectChange !== null && !access('edit', projectChange)) throw new Error('Project unavailable');
       const { sessionId, worktree, ...safePatch } = patch;
       const task = applyPatch(card.task, safePatch);
-      // Preserve rank on non-move edits (unless explicitly changing rank)
       if (!('rank' in patch)) {
         task.rank = card.task.rank;
       }
       const launch = card.launch;
-      if (changingProject) {
-        const updateWithProject = db.prepare('UPDATE cards SET task = ?, launch = ?, project_id = ?, revision = revision + 1 WHERE id = ? AND revision = ?');
-        const result = updateWithProject.run(JSON.stringify(task), JSON.stringify(launch), task.projectId, id, expectedRevision);
-        if (result.changes === 0) throw new Error('Card revision conflict');
-      } else {
-        const result = update.run(JSON.stringify(task), JSON.stringify(launch), id, expectedRevision);
-        if (result.changes === 0) throw new Error('Card revision conflict');
-      }
-      return { task, launch, revision: expectedRevision + 1 };
+      const { updatedAt, createdAt, ...taskWithoutTimestamps } = task;
+      // Canonical payload based on stable inputs: patch intent, not current card state
+      const canonicalPayload = { task: taskWithoutTimestamps, launch, projectChange };
+
+      const result = executeMutation(
+        operationId,
+        actor,
+        expectedRevision,
+        canonicalPayload,
+        () => {
+          const isProjectChange = projectChange !== null;
+          if (isProjectChange) {
+            const updateResult = updateWithProject.run(JSON.stringify(task), JSON.stringify(launch), task.projectId, id, expectedRevision);
+            if (updateResult.changes === 0) throw new Error('Card revision conflict');
+          } else {
+            const updateResult = update.run(JSON.stringify(task), JSON.stringify(launch), id, expectedRevision);
+            if (updateResult.changes === 0) throw new Error('Card revision conflict');
+          }
+          return { task, launch, revision: expectedRevision + 1 };
+        },
+        access,
+        getCard,
+        id
+      );
+
+      return { task: result.task, launch: result.launch, revision: result.revision, operationId: result.operationId };
     };
 
-    const deleteCard = (access: ProjectAccess, id: string, expectedRevision: number) => {
+    // ---- Delete with client-supplied opId ----
+    const deleteCardWithOpId = (
+      access: ProjectAccess,
+      actor: string,
+      operationId: string,
+      id: string,
+      expectedRevision: number
+    ) => {
       const card = getCard(access, id);
       if (!card || card.task.projectId === null || !access('delete', card.task.projectId)) throw new Error('Project unavailable');
-      const del = db.prepare('DELETE FROM cards WHERE id = ? AND revision = ?');
-      const result = del.run(id, expectedRevision);
-      if (result.changes === 0) throw new Error('Card revision conflict');
-      return true;
+
+      const payload = { cardId: id, hadSession: !!card.task.sessionId, hadWorktree: !!card.task.worktree };
+
+      const result = executeMutation(
+        operationId,
+        actor,
+        expectedRevision,
+        payload,
+        () => {
+          const deleteResult = del.run(id, expectedRevision);
+          if (deleteResult.changes === 0) throw new Error('Card revision conflict');
+          // Record orphan dismissal
+          insertDismissal.run(id, operationId, actor);
+          // Return the card state before deletion for replay
+          return { task: card.task, launch: card.launch, revision: expectedRevision };
+        },
+        access,
+        getCard,
+        id
+      );
+
+      return { operationId: result.operationId, revision: result.revision };
     };
 
+    // ---- Legacy simple create (for backward compatibility with existing tests) ----
+    const createCard = (access: ProjectAccess, draft: Pick<TaskDraft, 'title' | 'description' | 'projectId'>, settings: LaunchDraft) => {
+      return createCardWithOpId(access, 'legacy', `legacy-create-${Date.now()}-${Math.random().toString(36).slice(2)}`, draft, settings);
+    };
+
+    // ---- Legacy simple edit (for backward compatibility) ----
+    const editLaunchDraft = (access: ProjectAccess, id: string, expectedRevision: number, settings: LaunchDraft) => {
+      return editLaunchDraftWithOpId(access, 'legacy', `legacy-edit-${Date.now()}-${Math.random().toString(36).slice(2)}`, id, expectedRevision, settings);
+    };
+
+    // ---- Legacy simple update (for backward compatibility) ----
+    const updateCard = (access: ProjectAccess, id: string, expectedRevision: number, patch: TaskPatch) => {
+      return updateCardWithOpId(access, 'legacy', `legacy-update-${Date.now()}-${Math.random().toString(36).slice(2)}`, id, expectedRevision, patch);
+    };
+
+    // ---- Legacy simple delete (for backward compatibility) ----
+    const deleteCard = (access: ProjectAccess, id: string, expectedRevision: number) => {
+      return deleteCardWithOpId(access, 'legacy', `legacy-delete-${Date.now()}-${Math.random().toString(36).slice(2)}`, id, expectedRevision);
+    };
+
+    // ---- Legacy idempotentEdit (for backward compatibility) ----
     const idempotentEdit = (access: ProjectAccess, id: string, expectedRevision: number, settings: LaunchDraft) => {
       const card = getCard(access, id);
       if (!card || card.task.projectId === null || !access('edit', card.task.projectId)) throw new Error('Project unavailable');
       const launch = parseLaunchDraft(settings);
       const task = applyPatch(card.task, {});
-      const result = update.run(JSON.stringify(task), JSON.stringify(launch), id, expectedRevision);
-      if (result.changes === 0) {
-        const current = getCard(access, id);
-        if (current) return { task: current.task, launch: current.launch, revision: current.revision };
-        throw new Error('Card revision conflict');
-      }
-      return { task, launch, revision: expectedRevision + 1 };
+      const { updatedAt, createdAt, ...taskWithoutTimestamps } = task;
+      const canonicalPayload = JSON.stringify({ task: taskWithoutTimestamps, launch });
+      const payloadHash = createHash('sha256').update(canonicalPayload).digest('hex').slice(0, 16);
+      const operationId = `legacy-idempotent-${expectedRevision}-${payloadHash}`;
+      return editLaunchDraftWithOpId(access, 'legacy', operationId, id, expectedRevision, settings);
     };
 
-    return { getCard, listCards, createCard, editLaunchDraft, editLaunchDraftWithOpId, updateCard, deleteCard, idempotentEdit, [Symbol.dispose]: () => db.close() };
+    return {
+      getCard,
+      listCards,
+      createCard,
+      createCardWithOpId,
+      editLaunchDraft,
+      editLaunchDraftWithOpId,
+      updateCard,
+      updateCardWithOpId,
+      deleteCard,
+      deleteCardWithOpId,
+      idempotentEdit,
+      [Symbol.dispose]: () => db.close(),
+    };
   } catch (error) {
     db.close();
     throw error;

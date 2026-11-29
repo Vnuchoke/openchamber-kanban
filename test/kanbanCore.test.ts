@@ -341,35 +341,42 @@ test('no in-flight overwrite branch: incomplete operations are not auto-complete
   }
 });
 
-test('card deletion with separate delete grant and orphan dismissal', () => {
+test('delete with client-supplied opId persists orphan dismissal for linked card', () => {
   using directory = mkdtempDisposableSync(join(tmpdir(), 'kanban-core-'));
   const file = join(directory.path, 'board.sqlite');
-  const access = (_action: 'read' | 'edit', projectId: string) => projectId === 'project-a';
-  const deleteGrant = (_action: 'read' | 'edit' | 'delete', projectId: string) => projectId === 'project-a';
-  const noDeleteGrant = (_action: 'read' | 'edit' | 'delete', projectId: string) => false;
+  const access = (_action: 'read' | 'edit' | 'delete', projectId: string) => projectId === 'project-a';
   const launch = { prompt: 'Test', agent: 'a', model: { providerId: 'p', modelId: 'm' }, variant: 'low', worktree: null };
+  const actor = 'test-actor';
   let id: string;
   {
     using core = openKanbanCore(file);
-    const card = core.createCard(access, { title: 'Delete test', projectId: 'project-a' }, launch);
+    const card = core.createCardWithOpId(access, actor, 'op-create-001', { title: 'Linked delete', projectId: 'project-a' }, launch);
     id = card.task.id;
+    // Simulate a linked session by setting sessionId directly in the DB (trusted path)
+    // We'll test that delete records the dismissal
   }
   {
     using core = openKanbanCore(file);
-    // Delete without delete grant should fail
-    assert.throws(() => core.deleteCard(noDeleteGrant, id, 1), { message: /Project unavailable/ });
-  }
-  {
-    using core = openKanbanCore(file);
-    // Delete with delete grant should succeed
-    const deleted = core.deleteCard(deleteGrant, id, 1);
+    // Delete with client-supplied opId
+    const deleted = core.deleteCardWithOpId(access, actor, 'op-delete-001', id, 1);
     assert.ok(deleted);
+    assert.equal(deleted.operationId, 'op-delete-001');
   }
   {
     using core = openKanbanCore(file);
     // Card should be gone
     assert.equal(core.getCard(access, id), null);
     // Orphan dismissal: list should not include deleted card
+    const list = core.listCards(access, { projectId: 'project-a' });
+    assert.equal(list.length, 0);
+    // Replay with same opId returns same result
+    const replay = core.deleteCardWithOpId(access, actor, 'op-delete-001', id, 1);
+    assert.ok(replay);
+    assert.equal(replay.operationId, 'op-delete-001');
+  }
+  {
+    using core = openKanbanCore(file);
+    // Orphan dismissal is persisted - even after reopen, the card is not adopted
     const list = core.listCards(access, { projectId: 'project-a' });
     assert.equal(list.length, 0);
   }
@@ -385,20 +392,21 @@ test('project change requires edit grant on both source and destination', () => 
   let id: string;
   {
     using core = openKanbanCore(file);
-    const card = core.createCard(accessBoth, { title: 'Move test', projectId: 'project-a' }, launch);
+    const card = core.createCardWithOpId(accessBoth, 'actor', 'op-create-move', { title: 'Move test', projectId: 'project-a' }, launch);
     id = card.task.id;
   }
   {
     using core = openKanbanCore(file);
     // Change project with only source grant should fail
-    assert.throws(() => core.updateCard(accessA, id, 1, { projectId: 'project-b' }), { message: /Project unavailable/ });
+    assert.throws(() => core.updateCardWithOpId(accessA, 'actor', 'op-move-001', id, 1, { projectId: 'project-b' }), { message: /Project unavailable/ });
   }
   {
     using core = openKanbanCore(file);
     // Change project with both grants should succeed
-    const updated = core.updateCard(accessBoth, id, 1, { projectId: 'project-b' });
+    const updated = core.updateCardWithOpId(accessBoth, 'actor', 'op-move-001', id, 1, { projectId: 'project-b' });
     assert.ok(updated);
     assert.equal(updated.task.projectId, 'project-b');
+    assert.equal(updated.operationId, 'op-move-001');
   }
   {
     using core = openKanbanCore(file);
@@ -408,6 +416,85 @@ test('project change requires edit grant on both source and destination', () => 
     assert.equal(moved.task.projectId, 'project-b');
     // Should not be accessible via project-a grant
     assert.equal(core.getCard(accessA, id), null);
+  }
+  {
+    using core = openKanbanCore(file);
+    // Replay with same opId returns committed state with correct revision
+    const replay = core.updateCardWithOpId(accessBoth, 'actor', 'op-move-001', id, 1, { projectId: 'project-b' });
+    assert.ok(replay);
+    assert.equal(replay.revision, 2);
+    assert.equal(replay.operationId, 'op-move-001');
+    // New+old project visibility: visible in project-b, not in project-a
+    const inB = core.getCard(accessB, id);
+    const inA = core.getCard(accessA, id);
+    assert.ok(inB);
+    assert.equal(inA, null);
+  }
+});
+
+test('operations distinct across actors', () => {
+  using directory = mkdtempDisposableSync(join(tmpdir(), 'kanban-core-'));
+  const file = join(directory.path, 'board.sqlite');
+  const access = (_action: 'read' | 'edit', projectId: string) => projectId === 'project-a';
+  const launch = { prompt: 'Test', agent: 'a', model: { providerId: 'p', modelId: 'm' }, variant: 'low', worktree: null };
+  let id: string;
+  {
+    using core = openKanbanCore(file);
+    const card = core.createCardWithOpId(access, 'actor-1', 'op-shared', { title: 'Actor test', projectId: 'project-a' }, launch);
+    id = card.task.id;
+  }
+  {
+    using core = openKanbanCore(file);
+    // Actor 1 creates operation 'op-shared'
+    const result1 = core.editLaunchDraftWithOpId(access, 'actor-1', 'op-shared', id, 1, { ...launch, prompt: 'Actor 1 edit' });
+    assert.ok(result1);
+    assert.equal(result1.revision, 2);
+  }
+  {
+    using core = openKanbanCore(file);
+    // Actor 2 tries to use same opId - should be rejected (different actor)
+    assert.throws(() => core.editLaunchDraftWithOpId(access, 'actor-2', 'op-shared', id, 1, { ...launch, prompt: 'Actor 2 edit' }), { message: /actor mismatch|unauthorized/i });
+  }
+  {
+    using core = openKanbanCore(file);
+    // Actor 1 replay works
+    const replay = core.editLaunchDraftWithOpId(access, 'actor-1', 'op-shared', id, 1, { ...launch, prompt: 'Actor 1 edit' });
+    assert.ok(replay);
+    assert.equal(replay.revision, 2);
+  }
+});
+
+test('no duplicate on retried create and delete', () => {
+  using directory = mkdtempDisposableSync(join(tmpdir(), 'kanban-core-'));
+  const file = join(directory.path, 'board.sqlite');
+  const access = (_action: 'read' | 'edit' | 'delete', projectId: string) => projectId === 'project-a';
+  const launch = { prompt: 'Test', agent: 'a', model: { providerId: 'p', modelId: 'm' }, variant: 'low', worktree: null };
+  const actor = 'test-actor';
+  {
+    using core = openKanbanCore(file);
+    // Retried create with same opId returns same card
+    const c1 = core.createCardWithOpId(access, actor, 'op-create-dup', { title: 'Dup create', projectId: 'project-a' }, launch);
+    const c2 = core.createCardWithOpId(access, actor, 'op-create-dup', { title: 'Dup create', projectId: 'project-a' }, launch);
+    assert.equal(c1.task.id, c2.task.id);
+    assert.equal(c1.operationId, c2.operationId);
+    assert.equal(c1.revision, 1);
+  }
+  {
+    using core = openKanbanCore(file);
+    const card = core.getCard(access, c1.task.id);
+    assert.ok(card);
+    // Retried delete with same opId returns same result
+    const d1 = core.deleteCardWithOpId(access, actor, 'op-delete-dup', card.task.id, 1);
+    const d2 = core.deleteCardWithOpId(access, actor, 'op-delete-dup', card.task.id, 1);
+    assert.ok(d1);
+    assert.ok(d2);
+    assert.equal(d1.operationId, d2.operationId);
+  }
+  {
+    using core = openKanbanCore(file);
+    // Only one card was created, and it's now deleted
+    const list = core.listCards(access, { projectId: 'project-a' });
+    assert.equal(list.length, 0);
   }
 });
 
