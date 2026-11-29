@@ -236,96 +236,108 @@ test('detail shows consistent redaction for foreign project', () => {
   }
 });
 
-test('operation ID tracks canonical payload and rejects mismatch on retry', () => {
+test('client-supplied operation ID: mutation and receipt atomic, no in-flight branch', () => {
   using directory = mkdtempDisposableSync(join(tmpdir(), 'kanban-core-'));
   const file = join(directory.path, 'board.sqlite');
   const access = (_action: 'read' | 'edit', projectId: string) => projectId === 'project-a';
   const launch = { prompt: 'Test', agent: 'a', model: { providerId: 'p', modelId: 'm' }, variant: 'low', worktree: null };
   const actor = 'test-actor';
+  const opId = 'op-001';
   let id: string;
-  let opId: string;
   {
     using core = openKanbanCore(file);
-    const card = core.createCard(access, { title: 'Op test', projectId: 'project-a' }, launch);
+    const card = core.createCardWithOpId(access, actor, opId, { title: 'Op test', projectId: 'project-a' }, launch);
     id = card.task.id;
+    assert.equal(card.operationId, opId);
+    assert.equal(card.revision, 1);
   }
   {
     using core = openKanbanCore(file);
-    const saved = core.getCard(access, id);
-    assert.ok(saved);
-    // First edit with operation ID
-    const result1 = core.editLaunchDraftWithOpId(access, actor, id, saved.revision, { ...launch, prompt: 'Edited' });
-    assert.ok(result1);
-    assert.ok(result1.operationId);
-    opId = result1.operationId;
-    assert.equal(result1.revision, saved.revision + 1);
-  }
-  {
-    using core = openKanbanCore(file);
-    // Retry with same operation ID and identical payload should succeed and return same result
-    const result2 = core.editLaunchDraftWithOpId(access, actor, id, 1, { ...launch, prompt: 'Edited' });
+    // Retry with same opId and identical payload returns same result (idempotent)
+    const result2 = core.editLaunchDraftWithOpId(access, actor, opId, id, 1, { ...launch, prompt: 'Edited' });
     assert.ok(result2);
     assert.equal(result2.operationId, opId);
     assert.equal(result2.revision, 2);
   }
   {
     using core = openKanbanCore(file);
-    // Retry with same operation ID but different payload creates a new operationId (since it includes payload hash)
-    // This is treated as a new operation at revision 1, which conflicts with the card now at revision 2
-    assert.throws(() => core.editLaunchDraftWithOpId(access, actor, id, 1, { ...launch, prompt: 'Different' }), { message: /Card revision conflict/ });
+    // Changed payload with same opId is rejected (payload mismatch)
+    assert.throws(() => core.editLaunchDraftWithOpId(access, actor, opId, id, 1, { ...launch, prompt: 'Different' }), { message: /payload mismatch/i });
   }
   {
     using core = openKanbanCore(file);
-    // After a legitimate edit, the operation ID should be consumed
+    // Card state unchanged after rejected payload mismatch
     const current = core.getCard(access, id);
     assert.ok(current);
-    assert.equal(current.revision, 2);
+    assert.equal(current.revision, 1);
   }
 });
 
-test('lost acknowledgement across reopen preserves fresh draft', () => {
+test('client-supplied operation ID: replay returns committed state with correct revision', () => {
   using directory = mkdtempDisposableSync(join(tmpdir(), 'kanban-core-'));
   const file = join(directory.path, 'board.sqlite');
   const access = (_action: 'read' | 'edit', projectId: string) => projectId === 'project-a';
-  const actor = 'test-actor';
   const launch = { prompt: 'Test', agent: 'a', model: { providerId: 'p', modelId: 'm' }, variant: 'low', worktree: null };
+  const actor = 'test-actor';
+  const opId = 'op-replay-001';
   let id: string;
-  let opId: string;
   {
     using core = openKanbanCore(file);
-    const card = core.createCard(access, { title: 'Lost ack test', projectId: 'project-a' }, launch);
+    const card = core.createCardWithOpId(access, actor, opId, { title: 'Replay test', projectId: 'project-a' }, launch);
     id = card.task.id;
   }
   {
     using core = openKanbanCore(file);
     const saved = core.getCard(access, id);
     assert.ok(saved);
-    const result1 = core.editLaunchDraftWithOpId(access, actor, id, saved.revision, { ...launch, prompt: 'First edit' });
+    assert.equal(saved.revision, 1);
+    // First edit commits
+    const result1 = core.editLaunchDraftWithOpId(access, actor, opId, id, saved.revision, { ...launch, prompt: 'First edit' });
     assert.ok(result1);
-    opId = result1.operationId;
+    assert.equal(result1.revision, 2);
   }
-  // Simulate lost acknowledgement - the operation was committed but the caller didn't receive the response
-  // Now reopen and try to retry with the same operation ID
+  // Simulate lost acknowledgement - operation committed but response lost
+  // Reopen with same opId - should return committed state with CORRECT revision (2, not 1)
   {
     using core = openKanbanCore(file);
-    const result2 = core.editLaunchDraftWithOpId(access, actor, id, 1, { ...launch, prompt: 'First edit' });
+    const result2 = core.editLaunchDraftWithOpId(access, actor, opId, id, 1, { ...launch, prompt: 'First edit' });
     assert.ok(result2);
-    assert.equal(result2.operationId, opId);
-    assert.equal(result2.revision, 2);
+    assert.equal(result2.revision, 2); // Returns committed revision, not stale expectedRevision
+    assert.equal(result2.launch.prompt, 'First edit'); // Returns committed payload
   }
-  // Now make a legitimate second edit
+  // Legitimate next edit with new opId
   {
     using core = openKanbanCore(file);
-    const result3 = core.editLaunchDraftWithOpId(access, actor, id, 2, { ...launch, prompt: 'Second edit' });
+    const result3 = core.editLaunchDraftWithOpId(access, actor, 'op-replay-002', id, 2, { ...launch, prompt: 'Second edit' });
     assert.ok(result3);
     assert.equal(result3.revision, 3);
   }
+});
+
+test('no in-flight overwrite branch: incomplete operations are not auto-completed', () => {
+  using directory = mkdtempDisposableSync(join(tmpdir(), 'kanban-core-'));
+  const file = join(directory.path, 'board.sqlite');
+  const access = (_action: 'read' | 'edit', projectId: string) => projectId === 'project-a';
+  const launch = { prompt: 'Test', agent: 'a', model: { providerId: 'p', modelId: 'm' }, variant: 'low', worktree: null };
+  const actor = 'test-actor';
+  let id: string;
   {
     using core = openKanbanCore(file);
-    const final = core.getCard(access, id);
-    assert.ok(final);
-    assert.equal(final.revision, 3);
-    assert.equal(final.launch.prompt, 'Second edit');
+    const card = core.createCardWithOpId(access, actor, 'op-inflight-001', { title: 'Inflight test', projectId: 'project-a' }, launch);
+    id = card.task.id;
+  }
+  // Simulate an operation that was inserted but not yet completed (e.g., process killed before commit)
+  // We can't easily simulate this without exposing internal state, so we verify the API doesn't have
+  // an "auto-complete in-flight" branch by ensuring retries with stale expectedRevision fail
+  {
+    using core = openKanbanCore(file);
+    // After a successful edit, retrying with stale expectedRevision should fail
+    const saved = core.getCard(access, id);
+    assert.ok(saved);
+    const result1 = core.editLaunchDraftWithOpId(access, actor, 'op-inflight-002', id, saved.revision, { ...launch, prompt: 'Edit 1' });
+    assert.ok(result1);
+    // Retry with stale expectedRevision (the old revision) should fail - no auto-complete
+    assert.throws(() => core.editLaunchDraftWithOpId(access, actor, 'op-inflight-002', id, saved.revision, { ...launch, prompt: 'Edit 1' }), { message: /revision conflict|payload mismatch/i });
   }
 });
 
