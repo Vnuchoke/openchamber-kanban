@@ -37,13 +37,15 @@ export const openKanbanCore = (file: string) => {
       revision INTEGER NOT NULL CHECK (revision > 0)
     ) STRICT`);
     db.exec(`CREATE TABLE IF NOT EXISTS operations (
-      operation_id TEXT PRIMARY KEY,
       actor TEXT NOT NULL,
+      operation_id TEXT NOT NULL,
       card_id TEXT NOT NULL,
+      project_id TEXT NOT NULL,
+      command TEXT NOT NULL,
       expected_revision INTEGER NOT NULL,
       payload TEXT NOT NULL,
-      result_revision INTEGER,
-      created_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now') * 1000)
+      response TEXT NOT NULL,
+      PRIMARY KEY (actor, operation_id)
     ) STRICT`);
     db.exec(`CREATE TABLE IF NOT EXISTS orphan_dismissals (
       card_id TEXT PRIMARY KEY,
@@ -59,9 +61,8 @@ export const openKanbanCore = (file: string) => {
     const updateWithProject = db.prepare('UPDATE cards SET task = ?, launch = ?, project_id = ?, revision = revision + 1 WHERE id = ? AND revision = ?');
     const column = db.prepare("SELECT task FROM cards WHERE json_extract(task, '$.status') = 'backlog'");
     const del = db.prepare('DELETE FROM cards WHERE id = ? AND revision = ?');
-    const insertOp = db.prepare('INSERT INTO operations (operation_id, actor, card_id, expected_revision, payload) VALUES (?, ?, ?, ?, ?)');
-    const getOp = db.prepare('SELECT * FROM operations WHERE operation_id = ?');
-    const updateOp = db.prepare('UPDATE operations SET result_revision = ? WHERE operation_id = ?');
+    const insertOp = db.prepare('INSERT INTO operations (actor, operation_id, card_id, project_id, command, expected_revision, payload, response) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+    const getOp = db.prepare('SELECT * FROM operations WHERE actor = ? AND operation_id = ?');
     const insertDismissal = db.prepare('INSERT INTO orphan_dismissals (card_id, operation_id, actor) VALUES (?, ?, ?)');
 
     const getCard = (access: ProjectAccess, id: string) => {
@@ -112,52 +113,37 @@ export const openKanbanCore = (file: string) => {
     // Payload mismatch throws. Actor mismatch throws.
     // No in-flight auto-complete branch.
 
-    const executeMutation = <T extends { task: any; launch: any; revision: number },>(
+    const executeMutation = <T,>(
       operationId: string,
       actor: string,
+      command: string,
       expectedRevision: number,
+      projectId: string,
       payload: object,
       mutationFn: () => T,
-      access: ProjectAccess,
-      getCardFn: (access: ProjectAccess, id: string) => { task: any; launch: any; revision: number } | null,
-      cardId: string
-    ): T & { operationId: string; revision: number } => {
+      authorizeReplay: (projectId: string) => boolean,
+    ): T => {
       const canonicalPayload = JSON.stringify(payload);
-      const existingOp = getOp.get(operationId) as
-        | { operation_id: string; actor: string; card_id: string; expected_revision: number; payload: string; result_revision: number | null }
-        | undefined;
-
-      if (existingOp) {
-        if (existingOp.actor !== actor) throw new Error('Actor mismatch');
-        if (existingOp.payload !== canonicalPayload) throw new Error('Payload mismatch');
-        if (existingOp.result_revision !== null) {
-          // Return committed result with full card state - use card_id from operation record
-          const replayCardId = existingOp.card_id || cardId;
-          const current = getCardFn(access, replayCardId);
-          if (!current) throw new Error('Card not found');
-          return { ...current, operationId, revision: existingOp.result_revision } as T & { operationId: string; revision: number };
-        }
-        // Operation exists but not yet recorded as complete - this should not happen with atomic design
-        throw new Error('Operation in inconsistent state');
-      }
-
-      // New operation - atomic transaction using BEGIN/COMMIT/ROLLBACK
-      const canonicalPayloadStr = JSON.stringify(payload);
       db.exec('BEGIN IMMEDIATE');
       try {
-        insertOp.run(operationId, actor, '', expectedRevision, JSON.stringify(payload));
-        const result = mutationFn();
-        // For create (expectedRevision=0), update the operation with the generated card ID
-        if (expectedRevision === 0 && result.task?.id) {
-          db.prepare('UPDATE operations SET card_id = ? WHERE operation_id = ?').run(result.task.id, operationId);
+        const existing = getOp.get(actor, operationId) as
+          | { project_id: string; command: string; expected_revision: number; payload: string; response: string }
+          | undefined;
+        if (existing) {
+          if (!authorizeReplay(existing.project_id)) throw new Error('Project unavailable');
+          if (existing.command !== command || existing.expected_revision !== expectedRevision || existing.payload !== canonicalPayload) {
+            throw new Error('Payload mismatch');
+          }
+          const response = JSON.parse(existing.response) as T;
+          db.exec('COMMIT');
+          return response;
         }
-        updateOp.run(result.revision, operationId);
+        const response = mutationFn();
+        insertOp.run(actor, operationId, '', projectId, command, expectedRevision, canonicalPayload, JSON.stringify(response));
         db.exec('COMMIT');
-        return { ...result, operationId, revision: result.revision } as T & { operationId: string; revision: number };
+        return response;
       } catch (error) {
         db.exec('ROLLBACK');
-        // Rollback operation record on conflict
-        db.prepare('DELETE FROM operations WHERE operation_id = ?').run(operationId);
         throw error;
       }
     };
