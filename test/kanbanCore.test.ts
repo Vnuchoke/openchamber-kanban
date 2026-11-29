@@ -253,6 +253,14 @@ test('client-supplied operation ID: mutation and receipt atomic, no in-flight br
   }
   {
     using core = openKanbanCore(file);
+    // First edit with opId succeeds
+    const result1 = core.editLaunchDraftWithOpId(access, actor, opId, id, 1, { ...launch, prompt: 'Edited' });
+    assert.ok(result1);
+    assert.equal(result1.operationId, opId);
+    assert.equal(result1.revision, 2);
+  }
+  {
+    using core = openKanbanCore(file);
     // Retry with same opId and identical payload returns same result (idempotent)
     const result2 = core.editLaunchDraftWithOpId(access, actor, opId, id, 1, { ...launch, prompt: 'Edited' });
     assert.ok(result2);
@@ -266,10 +274,10 @@ test('client-supplied operation ID: mutation and receipt atomic, no in-flight br
   }
   {
     using core = openKanbanCore(file);
-    // Card state unchanged after rejected payload mismatch
+    // Card state unchanged after rejected payload mismatch (stays at revision 2 from successful first edit)
     const current = core.getCard(access, id);
     assert.ok(current);
-    assert.equal(current.revision, 1);
+    assert.equal(current.revision, 2);
   }
 });
 
@@ -314,7 +322,7 @@ test('client-supplied operation ID: replay returns committed state with correct 
   }
 });
 
-test('no in-flight overwrite branch: incomplete operations are not auto-completed', () => {
+test('no in-flight overwrite branch: identical input replays, stale new ID fails', () => {
   using directory = mkdtempDisposableSync(join(tmpdir(), 'kanban-core-'));
   const file = join(directory.path, 'board.sqlite');
   const access = (_action: 'read' | 'edit', projectId: string) => projectId === 'project-a';
@@ -326,18 +334,24 @@ test('no in-flight overwrite branch: incomplete operations are not auto-complete
     const card = core.createCardWithOpId(access, actor, 'op-inflight-001', { title: 'Inflight test', projectId: 'project-a' }, launch);
     id = card.task.id;
   }
-  // Simulate an operation that was inserted but not yet completed (e.g., process killed before commit)
-  // We can't easily simulate this without exposing internal state, so we verify the API doesn't have
-  // an "auto-complete in-flight" branch by ensuring retries with stale expectedRevision fail
+  // Verify idempotent replay with same opId and payload
   {
     using core = openKanbanCore(file);
-    // After a successful edit, retrying with stale expectedRevision should fail
     const saved = core.getCard(access, id);
     assert.ok(saved);
     const result1 = core.editLaunchDraftWithOpId(access, actor, 'op-inflight-002', id, saved.revision, { ...launch, prompt: 'Edit 1' });
     assert.ok(result1);
-    // Retry with stale expectedRevision (the old revision) should fail - no auto-complete
-    assert.throws(() => core.editLaunchDraftWithOpId(access, actor, 'op-inflight-002', id, saved.revision, { ...launch, prompt: 'Edit 1' }), { message: /revision conflict|payload mismatch/i });
+    assert.equal(result1.revision, 2);
+    // Retry with same opId and identical payload - returns committed result (idempotent)
+    const result2 = core.editLaunchDraftWithOpId(access, actor, 'op-inflight-002', id, saved.revision, { ...launch, prompt: 'Edit 1' });
+    assert.ok(result2);
+    assert.equal(result2.revision, 2);
+    assert.equal(result2.operationId, 'op-inflight-002');
+  }
+  // Different opId with stale expectedRevision should fail (new operation ID, stale revision)
+  {
+    using core = openKanbanCore(file);
+    assert.throws(() => core.editLaunchDraftWithOpId(access, actor, 'op-inflight-003', id, 1, { ...launch, prompt: 'Edit 1' }), { message: /revision conflict/i });
   }
 });
 
