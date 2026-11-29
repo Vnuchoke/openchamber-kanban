@@ -131,8 +131,9 @@ export const openKanbanCore = (file: string) => {
         if (existingOp.actor !== actor) throw new Error('Actor mismatch');
         if (existingOp.payload !== canonicalPayload) throw new Error('Payload mismatch');
         if (existingOp.result_revision !== null) {
-          // Return committed result with full card state
-          const current = getCardFn(access, cardId);
+          // Return committed result with full card state - use card_id from operation record
+          const replayCardId = existingOp.card_id || cardId;
+          const current = getCardFn(access, replayCardId);
           if (!current) throw new Error('Card not found');
           return { ...current, operationId, revision: existingOp.result_revision } as T & { operationId: string; revision: number };
         }
@@ -146,6 +147,10 @@ export const openKanbanCore = (file: string) => {
       try {
         insertOp.run(operationId, actor, '', expectedRevision, JSON.stringify(payload));
         const result = mutationFn();
+        // For create (expectedRevision=0), update the operation with the generated card ID
+        if (expectedRevision === 0 && result.task?.id) {
+          db.prepare('UPDATE operations SET card_id = ? WHERE operation_id = ?').run(result.task.id, operationId);
+        }
         updateOp.run(result.revision, operationId);
         db.exec('COMMIT');
         return { ...result, operationId, revision: result.revision } as T & { operationId: string; revision: number };
