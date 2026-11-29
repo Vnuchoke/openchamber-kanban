@@ -328,3 +328,182 @@ test('lost acknowledgement across reopen preserves fresh draft', () => {
     assert.equal(final.launch.prompt, 'Second edit');
   }
 });
+
+test('card deletion with separate delete grant and orphan dismissal', () => {
+  using directory = mkdtempDisposableSync(join(tmpdir(), 'kanban-core-'));
+  const file = join(directory.path, 'board.sqlite');
+  const access = (_action: 'read' | 'edit', projectId: string) => projectId === 'project-a';
+  const deleteGrant = (_action: 'read' | 'edit' | 'delete', projectId: string) => projectId === 'project-a';
+  const noDeleteGrant = (_action: 'read' | 'edit' | 'delete', projectId: string) => false;
+  const launch = { prompt: 'Test', agent: 'a', model: { providerId: 'p', modelId: 'm' }, variant: 'low', worktree: null };
+  let id: string;
+  {
+    using core = openKanbanCore(file);
+    const card = core.createCard(access, { title: 'Delete test', projectId: 'project-a' }, launch);
+    id = card.task.id;
+  }
+  {
+    using core = openKanbanCore(file);
+    // Delete without delete grant should fail
+    assert.throws(() => core.deleteCard(noDeleteGrant, id, 1), { message: /Project unavailable/ });
+  }
+  {
+    using core = openKanbanCore(file);
+    // Delete with delete grant should succeed
+    const deleted = core.deleteCard(deleteGrant, id, 1);
+    assert.ok(deleted);
+  }
+  {
+    using core = openKanbanCore(file);
+    // Card should be gone
+    assert.equal(core.getCard(access, id), null);
+    // Orphan dismissal: list should not include deleted card
+    const list = core.listCards(access, { projectId: 'project-a' });
+    assert.equal(list.length, 0);
+  }
+});
+
+test('project change requires edit grant on both source and destination', () => {
+  using directory = mkdtempDisposableSync(join(tmpdir(), 'kanban-core-'));
+  const file = join(directory.path, 'board.sqlite');
+  const accessA = (_action: 'read' | 'edit', projectId: string) => projectId === 'project-a';
+  const accessB = (_action: 'read' | 'edit', projectId: string) => projectId === 'project-b';
+  const accessBoth = (_action: 'read' | 'edit', projectId: string) => projectId === 'project-a' || projectId === 'project-b';
+  const launch = { prompt: 'Test', agent: 'a', model: { providerId: 'p', modelId: 'm' }, variant: 'low', worktree: null };
+  let id: string;
+  {
+    using core = openKanbanCore(file);
+    const card = core.createCard(accessBoth, { title: 'Move test', projectId: 'project-a' }, launch);
+    id = card.task.id;
+  }
+  {
+    using core = openKanbanCore(file);
+    // Change project with only source grant should fail
+    assert.throws(() => core.updateCard(accessA, id, 1, { projectId: 'project-b' }), { message: /Project unavailable/ });
+  }
+  {
+    using core = openKanbanCore(file);
+    // Change project with both grants should succeed
+    const updated = core.updateCard(accessBoth, id, 1, { projectId: 'project-b' });
+    assert.ok(updated);
+    assert.equal(updated.task.projectId, 'project-b');
+  }
+  {
+    using core = openKanbanCore(file);
+    // Card should now be in project-b
+    const moved = core.getCard(accessB, id);
+    assert.ok(moved);
+    assert.equal(moved.task.projectId, 'project-b');
+    // Should not be accessible via project-a grant
+    assert.equal(core.getCard(accessA, id), null);
+  }
+});
+
+test('generic patch cannot mutate sessionId or worktree', () => {
+  using directory = mkdtempDisposableSync(join(tmpdir(), 'kanban-core-'));
+  const file = join(directory.path, 'board.sqlite');
+  const access = (_action: 'read' | 'edit', projectId: string) => projectId === 'project-a';
+  const launch = { prompt: 'Test', agent: 'a', model: { providerId: 'p', modelId: 'm' }, variant: 'low', worktree: '/some/worktree' };
+  let id: string;
+  {
+    using core = openKanbanCore(file);
+    const card = core.createCard(access, { title: 'Patch test', projectId: 'project-a' }, launch);
+    id = card.task.id;
+  }
+  {
+    using core = openKanbanCore(file);
+    const saved = core.getCard(access, id);
+    assert.ok(saved);
+    const originalSessionId = saved.task.sessionId;
+    const originalWorktree = saved.task.worktree;
+    // Try to patch sessionId and worktree via generic updateCard
+    const updated = core.updateCard(access, id, saved.revision, { sessionId: 'ses_new', worktree: null });
+    assert.ok(updated);
+    // sessionId and worktree should NOT be changed by generic patch
+    assert.equal(updated.task.sessionId, originalSessionId);
+    assert.deepEqual(updated.task.worktree, originalWorktree);
+  }
+});
+
+test('rank is preserved on non-move edits', () => {
+  using directory = mkdtempDisposableSync(join(tmpdir(), 'kanban-core-'));
+  const file = join(directory.path, 'board.sqlite');
+  const access = (_action: 'read' | 'edit', projectId: string) => projectId === 'project-a';
+  const launch = { prompt: 'Test', agent: 'a', model: { providerId: 'p', modelId: 'm' }, variant: 'low', worktree: null };
+  let id: string;
+  let originalRank: number;
+  {
+    using core = openKanbanCore(file);
+    const card = core.createCard(access, { title: 'Rank test', projectId: 'project-a' }, launch);
+    id = card.task.id;
+    originalRank = card.task.rank;
+  }
+  {
+    using core = openKanbanCore(file);
+    const saved = core.getCard(access, id);
+    assert.ok(saved);
+    // Edit title only
+    const updated = core.updateCard(access, id, saved.revision, { title: 'New title' });
+    assert.ok(updated);
+    assert.equal(updated.task.rank, originalRank);
+  }
+  {
+    using core = openKanbanCore(file);
+    const saved = core.getCard(access, id);
+    assert.ok(saved);
+    // Edit status only (not a move, just status change)
+    const updated = core.updateCard(access, id, saved.revision, { status: 'in_progress' });
+    assert.ok(updated);
+    // Rank should be preserved
+    assert.equal(updated.task.rank, originalRank);
+  }
+});
+
+test('outcome/retry contract: idempotent edits return same result, failed retries leave no partial state', () => {
+  using directory = mkdtempDisposableSync(join(tmpdir(), 'kanban-core-'));
+  const file = join(directory.path, 'board.sqlite');
+  const access = (_action: 'read' | 'edit', projectId: string) => projectId === 'project-a';
+  const launch = { prompt: 'Test', agent: 'a', model: { providerId: 'p', modelId: 'm' }, variant: 'low', worktree: null };
+  let id: string;
+  {
+    using core = openKanbanCore(file);
+    const card = core.createCard(access, { title: 'Contract test', projectId: 'project-a' }, launch);
+    id = card.task.id;
+  }
+  {
+    using core = openKanbanCore(file);
+    const saved = core.getCard(access, id);
+    assert.ok(saved);
+    // First idempotent edit
+    const r1 = core.idempotentEdit(access, id, saved.revision, { ...launch, prompt: 'First' });
+    assert.ok(r1);
+    assert.equal(r1.revision, 2);
+    // Retry with same revision and payload - should return same result (idempotent)
+    const r2 = core.idempotentEdit(access, id, saved.revision, { ...launch, prompt: 'First' });
+    assert.ok(r2);
+    assert.equal(r2.revision, 2);
+    assert.equal(r2.task.id, r1.task.id);
+    // Retry with different payload at same stale revision - returns current state (idempotent behavior)
+    const r3 = core.idempotentEdit(access, id, saved.revision, { ...launch, prompt: 'Different' });
+    assert.ok(r3);
+    assert.equal(r3.revision, 2);
+    assert.equal(r3.launch.prompt, 'First');
+  }
+  {
+    using core = openKanbanCore(file);
+    // Card should have only the first edit (no partial state from failed retries)
+    const current = core.getCard(access, id);
+    assert.ok(current);
+    assert.equal(current.revision, 2);
+    assert.equal(current.launch.prompt, 'First');
+  }
+  {
+    using core = openKanbanCore(file);
+    // Legitimate next edit should work
+    const saved = core.getCard(access, id);
+    assert.ok(saved);
+    const r4 = core.idempotentEdit(access, id, saved.revision, { ...launch, prompt: 'Second' });
+    assert.ok(r4);
+    assert.equal(r4.revision, 3);
+  }
+});

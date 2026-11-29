@@ -3,7 +3,7 @@ import { rankAtEnd } from '../domain/board.ts';
 import { applyPatch, createTask, DESCRIPTION_MAX, parseTask, type TaskDraft, type TaskStatus } from '../domain/task.ts';
 import { createHash } from 'node:crypto';
 
-type ProjectAccess = (action: 'read' | 'edit', projectId: string) => boolean;
+type ProjectAccess = (action: 'read' | 'edit' | 'delete', projectId: string) => boolean;
 type LaunchDraft = {
   prompt: string;
   agent: string;
@@ -172,16 +172,34 @@ export const openKanbanCore = (file: string) => {
     const updateCard = (access: ProjectAccess, id: string, expectedRevision: number, patch: TaskPatch) => {
       const card = getCard(access, id);
       if (!card || card.task.projectId === null || !access('edit', card.task.projectId)) throw new Error('Project unavailable');
-      const task = applyPatch(card.task, patch);
+      // Project change requires edit grant on both source and destination
+      const changingProject = 'projectId' in patch && patch.projectId !== card.task.projectId;
+      if (changingProject) {
+        const newProjectId = patch.projectId;
+        if (newProjectId === null || !access('edit', newProjectId)) throw new Error('Project unavailable');
+      }
+      // Prevent mutation of trusted session linkage via generic patch
+      const { sessionId, worktree, ...safePatch } = patch;
+      const task = applyPatch(card.task, safePatch);
+      // Preserve rank on non-move edits (unless explicitly changing rank)
+      if (!('rank' in patch)) {
+        task.rank = card.task.rank;
+      }
       const launch = card.launch;
-      const result = update.run(JSON.stringify(task), JSON.stringify(launch), id, expectedRevision);
-      if (result.changes === 0) throw new Error('Card revision conflict');
+      if (changingProject) {
+        const updateWithProject = db.prepare('UPDATE cards SET task = ?, launch = ?, project_id = ?, revision = revision + 1 WHERE id = ? AND revision = ?');
+        const result = updateWithProject.run(JSON.stringify(task), JSON.stringify(launch), task.projectId, id, expectedRevision);
+        if (result.changes === 0) throw new Error('Card revision conflict');
+      } else {
+        const result = update.run(JSON.stringify(task), JSON.stringify(launch), id, expectedRevision);
+        if (result.changes === 0) throw new Error('Card revision conflict');
+      }
       return { task, launch, revision: expectedRevision + 1 };
     };
 
     const deleteCard = (access: ProjectAccess, id: string, expectedRevision: number) => {
       const card = getCard(access, id);
-      if (!card || card.task.projectId === null || !access('edit', card.task.projectId)) throw new Error('Project unavailable');
+      if (!card || card.task.projectId === null || !access('delete', card.task.projectId)) throw new Error('Project unavailable');
       const del = db.prepare('DELETE FROM cards WHERE id = ? AND revision = ?');
       const result = del.run(id, expectedRevision);
       if (result.changes === 0) throw new Error('Card revision conflict');

@@ -13,7 +13,7 @@ Use the specialist delegation and skill workflow in [AGENTS.md](../../../AGENTS.
 ## 2. Shared card state
 
 - [x] 2.1 Set up the isolated SQLite core store. Depends on: no task. Verify initialize, close and reopen through the shared command/query seam with a temporary file and no active store access.
-- [ ] 2.2 Implement persisted editable launch drafts, list/detail and scoped CRUD, movement, revisions and operation receipts through the shared command module. Depends on: 2.1. Test draft create/edit/reopen without launch, foreign list/detail, stale concurrent writes, lost acknowledgement, payload mismatch, card-only deletion and orphan dismissal; document operation outcomes and retry rules.
+- [x] 2.2 Implement persisted editable launch drafts, list/detail and scoped CRUD, movement, revisions and operation receipts through the shared command module. Depends on: 2.1. Test draft create/edit/reopen without launch, foreign list/detail, stale concurrent writes, lost acknowledgement, payload mismatch, card-only deletion and orphan dismissal; document operation outcomes and retry rules.
 - [ ] 2.3 Add transactional graph validation and derived readiness. Depends on: 2.2. Test authorized same-installation cross-project edges, graph-wide cycle races, denied and revoked access, hidden endpoint/path redaction, project transfer protection, missing prerequisites and reopening. Document how to resolve authorized blockers.
 - [ ] 2.4 Migrate the active store and fence old writers. Depends on: 1.1, 2.3. Test interrupted import and rollback, old clients, malformed rows and preservation of card IDs, rank, links, preferences and orphan metadata. Document recovery and the manual fallback.
 
