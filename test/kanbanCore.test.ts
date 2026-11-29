@@ -242,35 +242,36 @@ test('client-supplied operation ID: mutation and receipt atomic, no in-flight br
   const access = (_action: 'read' | 'edit', projectId: string) => projectId === 'project-a';
   const launch = { prompt: 'Test', agent: 'a', model: { providerId: 'p', modelId: 'm' }, variant: 'low', worktree: null };
   const actor = 'test-actor';
-  const opId = 'op-001';
+  const createOpId = 'op-create-001';
+  const editOpId = 'op-edit-001';
   let id: string;
   {
     using core = openKanbanCore(file);
-    const card = core.createCardWithOpId(access, actor, opId, { title: 'Op test', projectId: 'project-a' }, launch);
+    const card = core.createCardWithOpId(access, actor, createOpId, { title: 'Op test', projectId: 'project-a' }, launch);
     id = card.task.id;
-    assert.equal(card.operationId, opId);
+    assert.equal(card.operationId, createOpId);
     assert.equal(card.revision, 1);
   }
   {
     using core = openKanbanCore(file);
-    // First edit with opId succeeds
-    const result1 = core.editLaunchDraftWithOpId(access, actor, opId, id, 1, { ...launch, prompt: 'Edited' });
+    // First edit with editOpId succeeds
+    const result1 = core.editLaunchDraftWithOpId(access, actor, editOpId, id, 1, { ...launch, prompt: 'Edited' });
     assert.ok(result1);
-    assert.equal(result1.operationId, opId);
+    assert.equal(result1.operationId, editOpId);
     assert.equal(result1.revision, 2);
   }
   {
     using core = openKanbanCore(file);
-    // Retry with same opId and identical payload returns same result (idempotent)
-    const result2 = core.editLaunchDraftWithOpId(access, actor, opId, id, 1, { ...launch, prompt: 'Edited' });
+    // Retry with same editOpId and identical payload returns same result (idempotent)
+    const result2 = core.editLaunchDraftWithOpId(access, actor, editOpId, id, 1, { ...launch, prompt: 'Edited' });
     assert.ok(result2);
-    assert.equal(result2.operationId, opId);
+    assert.equal(result2.operationId, editOpId);
     assert.equal(result2.revision, 2);
   }
   {
     using core = openKanbanCore(file);
-    // Changed payload with same opId is rejected (payload mismatch)
-    assert.throws(() => core.editLaunchDraftWithOpId(access, actor, opId, id, 1, { ...launch, prompt: 'Different' }), { message: /payload mismatch/i });
+    // Changed payload with same editOpId is rejected (payload mismatch)
+    assert.throws(() => core.editLaunchDraftWithOpId(access, actor, editOpId, id, 1, { ...launch, prompt: 'Different' }), { message: /payload mismatch/i });
   }
   {
     using core = openKanbanCore(file);
@@ -287,11 +288,12 @@ test('client-supplied operation ID: replay returns committed state with correct 
   const access = (_action: 'read' | 'edit', projectId: string) => projectId === 'project-a';
   const launch = { prompt: 'Test', agent: 'a', model: { providerId: 'p', modelId: 'm' }, variant: 'low', worktree: null };
   const actor = 'test-actor';
-  const opId = 'op-replay-001';
+  const createOpId = 'op-create-replay';
+  const editOpId = 'op-replay-001';
   let id: string;
   {
     using core = openKanbanCore(file);
-    const card = core.createCardWithOpId(access, actor, opId, { title: 'Replay test', projectId: 'project-a' }, launch);
+    const card = core.createCardWithOpId(access, actor, createOpId, { title: 'Replay test', projectId: 'project-a' }, launch);
     id = card.task.id;
   }
   {
@@ -300,7 +302,7 @@ test('client-supplied operation ID: replay returns committed state with correct 
     assert.ok(saved);
     assert.equal(saved.revision, 1);
     // First edit commits
-    const result1 = core.editLaunchDraftWithOpId(access, actor, opId, id, saved.revision, { ...launch, prompt: 'First edit' });
+    const result1 = core.editLaunchDraftWithOpId(access, actor, editOpId, id, saved.revision, { ...launch, prompt: 'First edit' });
     assert.ok(result1);
     assert.equal(result1.revision, 2);
   }
@@ -308,7 +310,7 @@ test('client-supplied operation ID: replay returns committed state with correct 
   // Reopen with same opId - should return committed state with CORRECT revision (2, not 1)
   {
     using core = openKanbanCore(file);
-    const result2 = core.editLaunchDraftWithOpId(access, actor, opId, id, 1, { ...launch, prompt: 'First edit' });
+    const result2 = core.editLaunchDraftWithOpId(access, actor, editOpId, id, 1, { ...launch, prompt: 'First edit' });
     assert.ok(result2);
     assert.equal(result2.revision, 2); // Returns committed revision, not stale expectedRevision
     assert.equal(result2.launch.prompt, 'First edit'); // Returns committed payload
@@ -460,19 +462,19 @@ test('operations distinct across actors', () => {
   {
     using core = openKanbanCore(file);
     // Actor 1 creates operation 'op-shared'
-    const result1 = core.editLaunchDraftWithOpId(access, 'actor-1', 'op-shared', id, 1, { ...launch, prompt: 'Actor 1 edit' });
+    const result1 = core.editLaunchDraftWithOpId(access, 'actor-1', 'op-shared', id, 1, { ...launch, prompt: 'Shared edit' });
     assert.ok(result1);
     assert.equal(result1.revision, 2);
   }
   {
     using core = openKanbanCore(file);
     // Actor 2 tries to use same opId - should be rejected (different actor)
-    assert.throws(() => core.editLaunchDraftWithOpId(access, 'actor-2', 'op-shared', id, 1, { ...launch, prompt: 'Actor 2 edit' }), { message: /actor mismatch|unauthorized/i });
+    assert.throws(() => core.editLaunchDraftWithOpId(access, 'actor-2', 'op-shared', id, 1, { ...launch, prompt: 'Shared edit' }), { message: /actor mismatch|unauthorized/i });
   }
   {
     using core = openKanbanCore(file);
     // Actor 1 replay works
-    const replay = core.editLaunchDraftWithOpId(access, 'actor-1', 'op-shared', id, 1, { ...launch, prompt: 'Actor 1 edit' });
+    const replay = core.editLaunchDraftWithOpId(access, 'actor-1', 'op-shared', id, 1, { ...launch, prompt: 'Shared edit' });
     assert.ok(replay);
     assert.equal(replay.revision, 2);
   }
@@ -484,10 +486,11 @@ test('no duplicate on retried create and delete', () => {
   const access = (_action: 'read' | 'edit' | 'delete', projectId: string) => projectId === 'project-a';
   const launch = { prompt: 'Test', agent: 'a', model: { providerId: 'p', modelId: 'm' }, variant: 'low', worktree: null };
   const actor = 'test-actor';
+  let c1: ReturnType<typeof core.createCardWithOpId>;
   {
     using core = openKanbanCore(file);
     // Retried create with same opId returns same card
-    const c1 = core.createCardWithOpId(access, actor, 'op-create-dup', { title: 'Dup create', projectId: 'project-a' }, launch);
+    c1 = core.createCardWithOpId(access, actor, 'op-create-dup', { title: 'Dup create', projectId: 'project-a' }, launch);
     const c2 = core.createCardWithOpId(access, actor, 'op-create-dup', { title: 'Dup create', projectId: 'project-a' }, launch);
     assert.equal(c1.task.id, c2.task.id);
     assert.equal(c1.operationId, c2.operationId);
