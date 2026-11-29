@@ -176,10 +176,24 @@ export const openKanbanCore = (file: string) => {
       });
       const task = { ...card, rank: rankAtEnd(tasks, card.status) };
 
-      // Insert directly without operation tracking (create is setup, not a replayable mutation)
-      insert.run(task.id, task.projectId, JSON.stringify(task), JSON.stringify(launch));
+      // Canonical payload for create: only draft + launch, NOT computed rank or generated ID
+      const canonicalPayload = { draft: { title: draft.title, description: draft.description, projectId: draft.projectId }, launch };
 
-      return { task, launch, revision: 1, operationId };
+      const result = executeMutation(
+        operationId,
+        actor,
+        0,
+        canonicalPayload,
+        () => {
+          insert.run(task.id, task.projectId, JSON.stringify(task), JSON.stringify(launch));
+          return { task, launch, revision: 1 };
+        },
+        access,
+        getCard,
+        task.id
+      );
+
+      return { task: result.task, launch: result.launch, revision: result.revision, operationId: result.operationId };
     };
 
     // ---- Edit launch draft with client-supplied opId ----
@@ -194,9 +208,8 @@ export const openKanbanCore = (file: string) => {
       const card = getCard(access, id);
       if (!card || card.task.projectId === null || !access('edit', card.task.projectId)) throw new Error('Project unavailable');
       const launch = parseLaunchDraft(settings);
-      const task = applyPatch(card.task, {});
-      const { updatedAt, createdAt, ...taskWithoutTimestamps } = task;
-      const canonicalPayload = { task: taskWithoutTimestamps, launch };
+      // Canonical payload for edit: only the launch draft being set
+      const canonicalPayload = { launch };
 
       const result = executeMutation(
         operationId,
@@ -204,6 +217,7 @@ export const openKanbanCore = (file: string) => {
         expectedRevision,
         canonicalPayload,
         () => {
+          const task = applyPatch(card.task, {});
           const updateResult = update.run(JSON.stringify(task), JSON.stringify(launch), id, expectedRevision);
           if (updateResult.changes === 0) throw new Error('Card revision conflict');
           return { task, launch, revision: expectedRevision + 1 };
@@ -325,10 +339,32 @@ export const openKanbanCore = (file: string) => {
       const launch = parseLaunchDraft(settings);
       const task = applyPatch(card.task, {});
       const { updatedAt, createdAt, ...taskWithoutTimestamps } = task;
-      const canonicalPayload = JSON.stringify({ task: taskWithoutTimestamps, launch });
-      const payloadHash = createHash('sha256').update(canonicalPayload).digest('hex').slice(0, 16);
+      const canonicalPayload = { task: taskWithoutTimestamps, launch };
+      const canonicalPayloadStr = JSON.stringify(canonicalPayload);
+      const payloadHash = createHash('sha256').update(canonicalPayloadStr).digest('hex').slice(0, 16);
       const operationId = `legacy-idempotent-${expectedRevision}-${payloadHash}`;
-      return editLaunchDraftWithOpId(access, 'legacy', operationId, id, expectedRevision, settings);
+
+      return executeMutation(
+        `idempotent-${operationId}`,
+        'legacy',
+        expectedRevision,
+        { task: { ...canonicalPayload.task }, launch: canonicalPayload.launch },
+        () => {
+          const launch = parseLaunchDraft(settings);
+          const task = applyPatch(card.task, {});
+          const updateResult = update.run(JSON.stringify(task), JSON.stringify(launch), id, expectedRevision);
+          if (updateResult.changes === 0) {
+            // Stale retry - return current state (idempotent)
+            const current = getCard(access, id);
+            if (current) return { task: current.task, launch: current.launch, revision: current.revision };
+            throw new Error('Card not found');
+          }
+          return { task, launch, revision: expectedRevision + 1 };
+        },
+        access,
+        getCard,
+        id
+      );
     };
 
     return {
